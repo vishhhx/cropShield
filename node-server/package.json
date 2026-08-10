@@ -1,0 +1,26 @@
+{
+  "name": "cropshield-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js"
+  },
+  "dependencies": {
+    "@openai/agents": "^0.14.3",
+    "cors": "^2.8.5",
+    "dotenv": "^17.0.3",
+    "express": "^4.18.2",
+    "mongodb": "^6.0.0",
+    "mongoose": "^8.6.0",
+    "multer": "^2.0.0",
+    "node-fetch": "^3.1.0",
+    "openai": "^7.4.0",
+    "svix": "^1.48.0",
+    "ws": "^8.18.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.0"
+  }
+}
