@@ -136,7 +136,7 @@ function ShieldIcon() {
             useNativeDriver: true,
           }),
         ]),
-      ])
+      ]),
     ).start();
   }, []);
 
@@ -149,10 +149,15 @@ function ShieldIcon() {
     <View style={styles.shieldWrapper}>
       {/* Glow ring */}
       <Animated.View
-        style={[styles.glowRing, { opacity: glowOpacity, transform: [{ scale: pulse }] }]}
+        style={[
+          styles.glowRing,
+          { opacity: glowOpacity, transform: [{ scale: pulse }] },
+        ]}
       />
       {/* Shield body */}
-      <Animated.View style={[styles.shieldOuter, { transform: [{ scale: pulse }] }]}>
+      <Animated.View
+        style={[styles.shieldOuter, { transform: [{ scale: pulse }] }]}
+      >
         <View style={styles.shieldInner}>
           <Text style={styles.shieldEmoji}>🛡️</Text>
           <Text style={styles.shieldLeaf}>🌱</Text>
@@ -239,7 +244,7 @@ export default function WelcomeScreen() {
 
   return (
     <View style={styles.root}>
-      <StatusBar barStyle="light-content" backgroundColor="#0a1a0f" />
+      <StatusBar barStyle="dark-content" backgroundColor="#f6fbf7" />
 
       {/* Background gradient layers */}
       <View style={styles.bgLayer1} />
@@ -280,7 +285,8 @@ export default function WelcomeScreen() {
             <View style={styles.taglineLine} />
           </View>
           <Text style={styles.description}>
-            AI-powered plant health monitoring.{"\n"}Detect diseases early, protect your harvest.
+            AI-powered plant health monitoring.{"\n"}Detect diseases early,
+            protect your harvest.
           </Text>
         </Animated.View>
 
@@ -345,12 +351,12 @@ export default function WelcomeScreen() {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: "#0a1a0f",
+    backgroundColor: "#f6fbf7",
     overflow: "hidden",
   },
   loadingContainer: {
     flex: 1,
-    backgroundColor: "#0a1a0f",
+    backgroundColor: "#f6fbf7",
     alignItems: "center",
     justifyContent: "center",
   },
@@ -358,7 +364,7 @@ const styles = StyleSheet.create({
   // ── Background ──
   bgLayer1: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "#0a1a0f",
+    backgroundColor: "#f6fbf7",
   },
   bgLayer2: {
     position: "absolute",
@@ -367,8 +373,8 @@ const styles = StyleSheet.create({
     width: width * 1.4,
     height: height * 0.6,
     borderRadius: width * 0.7,
-    backgroundColor: "#0d2e18",
-    opacity: 0.8,
+    backgroundColor: "#e8f5e9",
+    opacity: 0.9,
   },
   bgLayer3: {
     position: "absolute",
@@ -377,8 +383,8 @@ const styles = StyleSheet.create({
     width: width * 1.1,
     height: height * 0.5,
     borderRadius: width * 0.55,
-    backgroundColor: "#071510",
-    opacity: 0.6,
+    backgroundColor: "#dceddf",
+    opacity: 0.45,
   },
   gridOverlay: {
     ...StyleSheet.absoluteFillObject,
@@ -412,12 +418,12 @@ const styles = StyleSheet.create({
     width: 96,
     height: 96,
     borderRadius: 48,
-    backgroundColor: "#1b5e20",
+    backgroundColor: "#e8f5e9",
     borderWidth: 2,
-    borderColor: "#4caf50",
+    borderColor: "#2e7d32",
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: "#4caf50",
+    shadowColor: "#2e7d32",
     shadowOffset: { width: 0, height: 0 },
     shadowOpacity: 0.6,
     shadowRadius: 16,
@@ -453,10 +459,10 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   cropText: {
-    color: "#a5d6a7",
+    color: "#173f2a",
   },
   shieldText: {
-    color: "#4caf50",
+    color: "#2e7d32",
   },
   taglineRow: {
     flexDirection: "row",
@@ -467,17 +473,17 @@ const styles = StyleSheet.create({
   taglineLine: {
     height: 1,
     width: 32,
-    backgroundColor: "#2e7d32",
+    backgroundColor: "#9bc7a5",
   },
   tagline: {
-    color: "#81c784",
+    color: "#56816a",
     fontSize: 13,
     fontWeight: "600",
     letterSpacing: 2,
     textTransform: "uppercase",
   },
   description: {
-    color: "#66bb6a",
+    color: "#527061",
     fontSize: 15,
     textAlign: "center",
     lineHeight: 24,
@@ -495,15 +501,15 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   pill: {
-    backgroundColor: "rgba(76, 175, 80, 0.12)",
+    backgroundColor: "#e8f5e9",
     borderWidth: 1,
-    borderColor: "rgba(76, 175, 80, 0.3)",
+    borderColor: "#c6e2cc",
     borderRadius: 20,
     paddingHorizontal: 14,
     paddingVertical: 7,
   },
   pillText: {
-    color: "#a5d6a7",
+    color: "#356848",
     fontSize: 12,
     fontWeight: "600",
   },
@@ -522,45 +528,45 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     paddingVertical: 18,
     alignItems: "center",
-    shadowColor: "#4caf50",
+    shadowColor: "#2e7d32",
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.4,
+    shadowOpacity: 0.2,
     shadowRadius: 12,
     elevation: 8,
     borderWidth: 1,
-    borderColor: "#4caf50",
+    borderColor: "#2e7d32",
   },
   btnPressed: {
     transform: [{ scale: 0.97 }],
     opacity: 0.9,
   },
   btnPrimaryText: {
-    color: "#e8f5e9",
+    color: "#ffffff",
     fontSize: 17,
     fontWeight: "700",
     letterSpacing: 0.5,
   },
   btnSecondary: {
     width: "100%",
-    backgroundColor: "transparent",
+    backgroundColor: "#ffffff",
     borderRadius: 16,
     paddingVertical: 17,
     alignItems: "center",
     borderWidth: 1.5,
-    borderColor: "#388e3c",
+    borderColor: "#b7d5bf",
   },
   btnSecondaryPressed: {
-    backgroundColor: "rgba(56,142,60,0.1)",
+    backgroundColor: "#e8f5e9",
     transform: [{ scale: 0.97 }],
   },
   btnSecondaryText: {
-    color: "#81c784",
+    color: "#2e7d32",
     fontSize: 17,
     fontWeight: "600",
     letterSpacing: 0.5,
   },
   termsText: {
-    color: "#388e3c",
+    color: "#6d8c7a",
     fontSize: 11,
     textAlign: "center",
     marginTop: 4,
@@ -576,7 +582,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   bottomDecorText: {
-    color: "#2e7d32",
+    color: "#56816a",
     fontSize: 12,
     letterSpacing: 0.5,
     opacity: 0.6,

@@ -24,13 +24,10 @@ import {
   Text,
   TouchableOpacity,
   View,
-  Dimensions,
   StatusBar,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
-
-const { width } = Dimensions.get("window");
 
 // ─── Info Row ──────────────────────────────────────────────────────────────
 function InfoRow({
@@ -132,7 +129,7 @@ export default function ProfileScreen() {
 
   return (
     <View style={styles.root}>
-      <StatusBar barStyle="light-content" backgroundColor="#0a1a0f" />
+      <StatusBar barStyle="dark-content" backgroundColor="#f5faf5" />
 
       {/* BG blob */}
       <View style={styles.bgBlob} />
@@ -308,10 +305,10 @@ export default function ProfileScreen() {
 
 // ─── Styles ────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "#0a1a0f" },
+  root: { flex: 1, backgroundColor: "#f5faf5" },
   loadingContainer: {
     flex: 1,
-    backgroundColor: "#0a1a0f",
+    backgroundColor: "#f5faf5",
     alignItems: "center",
     justifyContent: "center",
   },
@@ -322,7 +319,7 @@ const styles = StyleSheet.create({
     width: 300,
     height: 300,
     borderRadius: 150,
-    backgroundColor: "#0d2e18",
+    backgroundColor: "#dcefe0",
     opacity: 0.6,
   },
   scroll: { paddingHorizontal: 20, paddingTop: 60 },
@@ -355,9 +352,9 @@ const styles = StyleSheet.create({
 
   // Avatar card
   avatarCard: {
-    backgroundColor: "rgba(13,46,24,0.8)",
+    backgroundColor: "#ffffff",
     borderWidth: 1,
-    borderColor: "#1a3a1f",
+    borderColor: "#dcebdd",
     borderRadius: 24,
     alignItems: "center",
     paddingVertical: 28,
@@ -424,9 +421,9 @@ const styles = StyleSheet.create({
 
   // Info card
   infoCard: {
-    backgroundColor: "rgba(13,46,24,0.7)",
+    backgroundColor: "#ffffff",
     borderWidth: 1,
-    borderColor: "#1a3a1f",
+    borderColor: "#dcebdd",
     borderRadius: 20,
     padding: 18,
     marginBottom: 14,
@@ -449,9 +446,9 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   infoText: { flex: 1 },
-  infoLabel: { color: "#66bb6a", fontSize: 11, marginBottom: 2 },
-  infoValue: { color: "#c8e6c9", fontSize: 14, fontWeight: "600" },
-  divider: { height: 1, backgroundColor: "#1a3a1f", marginVertical: 12 },
+  infoLabel: { color: "#6c8b76", fontSize: 11, marginBottom: 2 },
+  infoValue: { color: "#31573e", fontSize: 14, fontWeight: "600" },
+  divider: { height: 1, backgroundColor: "#e2eee3", marginVertical: 12 },
 
   // Connected badge
   connectedBadge: {
@@ -466,7 +463,7 @@ const styles = StyleSheet.create({
 
   // Clerk user ID
   userId: {
-    color: "#4a7c59",
+    color: "#6f8275",
     fontSize: 12,
     fontFamily: "monospace",
     letterSpacing: 0.5,

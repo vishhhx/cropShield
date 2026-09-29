@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from fastapi import FastAPI, HTTPException, Query, Body
 from fastapi.responses import JSONResponse
-from PIL import Image
+from PIL import Image, ImageFilter, ImageOps, ImageStat
 from torchvision import transforms
 
 from training.model import create_model
@@ -45,6 +45,95 @@ def _build_eval_transforms() -> transforms.Compose:
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
     ])
+
+
+def _round_metric(value: float) -> float:
+    """Keep validation responses useful without returning noisy precision."""
+    return round(float(value), 2)
+
+
+def inspect_photo_quality(image_path: str) -> dict[str, Any]:
+    """Perform inexpensive, model-free checks before disease classification.
+
+    This is intentionally a *quality* gate, not a leaf detector. A later phase
+    will decide whether the subject is a crop leaf. Keeping the stages separate
+    makes failures explainable to the farmer and avoids treating a weak image as
+    a disease-model result.
+    """
+    try:
+        resolved_path = _resolve_image_path(image_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    try:
+        with Image.open(resolved_path) as opened_image:
+            # Mobile photos may have their orientation stored in EXIF metadata.
+            image = ImageOps.exif_transpose(opened_image).convert("RGB")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Could not open image: {exc}"
+        ) from exc
+
+    width, height = image.size
+    grayscale = image.convert("L")
+    grayscale_stats = ImageStat.Stat(grayscale)
+    # Edge variation is a lightweight blur proxy. It is deliberately only one
+    # of several checks and does not try to identify the plant or disease.
+    edge_stats = ImageStat.Stat(grayscale.filter(ImageFilter.FIND_EDGES))
+    brightness = grayscale_stats.mean[0]
+    contrast = grayscale_stats.stddev[0]
+    sharpness = edge_stats.stddev[0]
+
+    failures: list[dict[str, str]] = []
+    if min(width, height) < 320:
+        failures.append({
+            "code": "image_too_small",
+            "message": "The photo is too small to inspect leaf details clearly.",
+            "tip": "Move closer to one leaf and use the camera's highest quality setting.",
+        })
+    if brightness < 35:
+        failures.append({
+            "code": "too_dark",
+            "message": "The photo is too dark to see leaf symptoms reliably.",
+            "tip": "Take the photo in daylight and avoid covering the leaf with your shadow.",
+        })
+    elif brightness > 235:
+        failures.append({
+            "code": "too_bright",
+            "message": "The photo is overexposed, so leaf colour details are missing.",
+            "tip": "Avoid direct glare and tap the leaf on your camera screen before taking the photo.",
+        })
+    if contrast < 12:
+        failures.append({
+            "code": "low_contrast",
+            "message": "The leaf details are too flat to inspect reliably.",
+            "tip": "Use even natural light and place the leaf against a contrasting background.",
+        })
+    if sharpness < 12:
+        failures.append({
+            "code": "too_blurry",
+            "message": "The photo looks blurry, so disease spots may not be visible.",
+            "tip": "Hold the camera steady, focus on the leaf, and take another close photo.",
+        })
+
+    accepted = not failures
+    return {
+        "status": "accepted" if accepted else "retake_photo",
+        "accepted": accepted,
+        "message": (
+            "Photo quality is suitable for disease analysis."
+            if accepted
+            else failures[0]["message"]
+        ),
+        "reasons": failures,
+        "metrics": {
+            "width": width,
+            "height": height,
+            "brightness": _round_metric(brightness),
+            "contrast": _round_metric(contrast),
+            "sharpness": _round_metric(sharpness),
+        },
+    }
 
 
 def _load_class_names(path: Path) -> list[str]:
@@ -121,6 +210,16 @@ def read_root() -> dict[str, Any]:
 @app.get("/health")
 def health_check() -> JSONResponse:
     return JSONResponse(status_code=200, content={"status": "healthy", "service": "python-server"})
+
+
+@app.get("/validate-image")
+def validate_image(
+    image_path: str = Query(
+        ..., description="Relative or absolute path to the uploaded image."
+    ),
+) -> dict[str, Any]:
+    """Check that an uploaded photo is usable before disease inference."""
+    return inspect_photo_quality(image_path)
 
 
 @app.get("/predict")

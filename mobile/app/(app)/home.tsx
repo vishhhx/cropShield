@@ -67,6 +67,9 @@ type AnalysisEvent = {
 };
 type SpeechSound = {
   unloadAsync: () => Promise<void>;
+  pauseAsync: () => Promise<void>;
+  playAsync: () => Promise<void>;
+  getStatusAsync: () => Promise<{ isLoaded: boolean; isPlaying?: boolean }>;
   setOnPlaybackStatusUpdate: (
     callback: (status: { isLoaded: boolean; didJustFinish?: boolean }) => void,
   ) => void;
@@ -83,9 +86,11 @@ type ResultPayload = {
   weather_error?: string | null;
   nearby_resources?: { vendors?: NearbyResource[]; error?: string | null };
   similar_photos?: { url: string; label?: string; source?: string }[];
+  generated_image?: { url: string; source?: string };
   ai_analysis?:
     | (Diagnosis & {
         similar_photos?: { url: string; label?: string; source?: string }[];
+        generated_image?: { url: string; source?: string };
         video_references?: {
           title: string;
           youtube_search_query?: string;
@@ -96,6 +101,14 @@ type ResultPayload = {
     | null;
   requestId?: string;
 };
+type SavedDiagnosis = {
+  id: string;
+  status: string;
+  selectedCrop?: string;
+  createdAt?: string;
+  finalPrediction?: { predicted_class?: string; confidence?: number } | null;
+  finalAnalysis?: Diagnosis | null;
+};
 
 export default function HomeScreen() {
   const { userId } = useAuth();
@@ -105,16 +118,25 @@ export default function HomeScreen() {
   const [permission, requestPermission] = useCameraPermissions();
   const [stage, setStage] = useState<Stage>("camera");
   const [photoUri, setPhotoUri] = useState<string | null>(null);
+  const [photoUris, setPhotoUris] = useState<string[]>([]);
   const [fields, setFields] = useState<Field[]>([]);
   const [selectedFieldIndex, setSelectedFieldIndex] = useState<number | null>(
     null,
   );
   const [fieldsLoading, setFieldsLoading] = useState(false);
   const [result, setResult] = useState<ResultPayload | null>(null);
+  const [diagnosisSessionId, setDiagnosisSessionId] = useState<string | null>(
+    null,
+  );
+  const [diagnosisSessionStatus, setDiagnosisSessionStatus] = useState<
+    "collecting" | "needs_expert_review" | null
+  >(null);
   const [analysisEvents, setAnalysisEvents] = useState<AnalysisEvent[]>([]);
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [loadingMessage, setLoadingMessage] = useState("Preparing analysis");
   const [speakingLabel, setSpeakingLabel] = useState<string | null>(null);
+  const [speechPaused, setSpeechPaused] = useState(false);
+  const [savedDiagnoses, setSavedDiagnoses] = useState<SavedDiagnosis[]>([]);
 
   useEffect(() => {
     void Audio.setAudioModeAsync({
@@ -127,6 +149,25 @@ export default function HomeScreen() {
       void speechSoundRef.current?.unloadAsync().catch(() => {});
     };
   }, []);
+
+  const loadSavedDiagnoses = useCallback(async () => {
+    if (!userId) return;
+    try {
+      const response = await axios.get(
+        `${NODE_SERVER_URL}/api/diagnosis-sessions`,
+        {
+          headers: { "x-user-id": userId },
+        },
+      );
+      setSavedDiagnoses(response.data?.sessions ?? []);
+    } catch {
+      setSavedDiagnoses([]);
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    if (stage === "camera" || stage === "result") void loadSavedDiagnoses();
+  }, [stage, loadSavedDiagnoses]);
 
   const loadFields = useCallback(async () => {
     if (!userId) return;
@@ -153,18 +194,44 @@ export default function HomeScreen() {
   const chooseImage = async () => {
     const picked = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ["images"],
+      allowsMultipleSelection: true,
       allowsEditing: true,
       aspect: [4, 3],
       quality: 0.85,
     });
     if (!picked.canceled) {
-      setPhotoUri(picked.assets[0].uri);
+      const uris = picked.assets.map((asset) => asset.uri);
+      setPhotoUris(uris);
+      setPhotoUri(uris[0] ?? null);
       setStage("review");
     }
+  };
+  const chooseMoreImages = async () => {
+    const picked = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ["images"],
+      allowsMultipleSelection: true,
+      quality: 0.85,
+    });
+    if (!picked.canceled) {
+      const additions = picked.assets.map((asset) => asset.uri);
+      setPhotoUris((current) => {
+        const next = [...current, ...additions].slice(0, 5);
+        setPhotoUri(next[0] ?? null);
+        return next;
+      });
+    }
+  };
+  const addPhoto = () => {
+    Alert.alert("Add another photo", "Choose how to add a different angle.", [
+      { text: "Camera", onPress: () => setStage("camera") },
+      { text: "Gallery", onPress: () => void chooseMoreImages() },
+      { text: "Cancel", style: "cancel" },
+    ]);
   };
   const capture = async () => {
     const photo = await camera.current?.takePictureAsync({ quality: 0.85 });
     if (photo?.uri) {
+      setPhotoUris((current) => [...current, photo.uri]);
       setPhotoUri(photo.uri);
       setStage("review");
     }
@@ -183,7 +250,21 @@ export default function HomeScreen() {
     }
   };
   const analyze = async () => {
-    if (!photoUri || !userId) return;
+    if (!photoUris.length || !userId) return;
+    if (photoUris.length < 2) {
+      Alert.alert(
+        "Add another angle",
+        "Please upload at least two clear photos from different angles before starting the diagnosis.",
+      );
+      return;
+    }
+    if (diagnosisSessionStatus === "needs_expert_review") {
+      Alert.alert(
+        "Expert review needed",
+        "Three guided photo attempts were not enough for a reliable result. This scan has been saved for expert review.",
+      );
+      return;
+    }
     setStage("analyzing");
     setAnalysisEvents([
       {
@@ -233,42 +314,86 @@ export default function HomeScreen() {
       };
 
       const coords = await getCoordinates();
-      const filename = photoUri.split("/").pop() ?? "leaf.jpg";
-      const form = new FormData();
-      form.append("file", {
-        uri: Platform.OS === "ios" ? photoUri.replace("file://", "") : photoUri,
-        name: filename,
-        type: filename.toLowerCase().endsWith(".png")
-          ? "image/png"
-          : "image/jpeg",
-      } as unknown as Blob);
-      form.append("userId", userId);
-      form.append("top_k", "3");
-      form.append("requestId", requestId);
-      if (selectedFieldIndex !== null)
-        form.append("selectedFieldIndex", String(selectedFieldIndex));
-      if (coords) {
-        form.append("lat", String(coords.latitude));
-        form.append("lon", String(coords.longitude));
+      let sessionId = diagnosisSessionId;
+      let response: any = null;
+      for (let index = 0; index < photoUris.length; index += 1) {
+        const currentUri = photoUris[index];
+        const filename = currentUri.split("/").pop() ?? `leaf-${index + 1}.jpg`;
+        const form = new FormData();
+        form.append("file", {
+          uri:
+            Platform.OS === "ios"
+              ? currentUri.replace("file://", "")
+              : currentUri,
+          name: filename,
+          type: filename.toLowerCase().endsWith(".png")
+            ? "image/png"
+            : "image/jpeg",
+        } as unknown as Blob);
+        form.append("userId", userId);
+        form.append("top_k", "3");
+        form.append("requestId", requestId);
+        form.append(
+          "collectingBatch",
+          index < photoUris.length - 1 ? "true" : "false",
+        );
+        if (sessionId) form.append("diagnosisSessionId", sessionId);
+        if (selectedFieldIndex !== null)
+          form.append("selectedFieldIndex", String(selectedFieldIndex));
+        if (coords) {
+          form.append("lat", String(coords.latitude));
+          form.append("lon", String(coords.longitude));
+        }
+        setLoadingMessage(
+          `Checking leaf photo ${index + 1} of ${photoUris.length}`,
+        );
+        response = await axios.post(
+          `${NODE_SERVER_URL}/api/upload/predict`,
+          form,
+          { headers: { "x-user-id": userId }, timeout: 90_000 },
+        );
+        sessionId = response.data?.session?.id ?? sessionId;
+        setDiagnosisSessionId(sessionId);
+        if (response.data?.status !== "more_photos_needed") {
+          break;
+        }
       }
-      setLoadingMessage("Sending the scan to the analysis server");
-      const response = await axios.post(
-        `${NODE_SERVER_URL}/api/upload/predict`,
-        form,
-        { headers: { "x-user-id": userId }, timeout: 90_000 },
-      );
       analysisSocketRef.current?.close();
       analysisSocketRef.current = null;
       setAnalysisProgress(100);
       setLoadingMessage("Analysis complete");
       setResult(response.data);
+      setDiagnosisSessionId(response.data?.session?.id ?? sessionId);
+      setDiagnosisSessionStatus(response.data?.session?.status ?? "complete");
       setStage("result");
+      if (response.data?.status === "more_photos_needed") {
+        Alert.alert(
+          "Upload another leaf photo",
+          response.data.message ?? "Please select at least two clear angles.",
+        );
+        setStage("review");
+      }
     } catch (error: any) {
       analysisSocketRef.current?.close();
       analysisSocketRef.current = null;
+      const session = error?.response?.data?.session;
+      if (session?.id) setDiagnosisSessionId(session.id);
+      if (session?.status) setDiagnosisSessionStatus(session.status);
+      const responseStatus = error?.response?.data?.status;
+      const serverError = error?.response?.data?.error;
+      const serverDetail = error?.response?.data?.detail;
       Alert.alert(
-        "Analysis unavailable",
-        error?.response?.data?.error ??
+        responseStatus === "needs_expert_review"
+          ? "Expert review needed"
+          : responseStatus === "confirm_field_crop"
+            ? "Check the selected field"
+            : responseStatus === "needs_another_leaf_photo"
+              ? "Take another leaf photo"
+              : responseStatus === "retake_photo" ||
+                  responseStatus === "retake_leaf_photo"
+                ? "Retake this photo"
+                : "Analysis unavailable",
+        [serverError, serverDetail].filter(Boolean).join("\n\n") ||
           "Please check your connection and try again.",
       );
       setStage("review");
@@ -281,15 +406,41 @@ export default function HomeScreen() {
     speechSoundRef.current = null;
     setSpeakingLabel(null);
     setPhotoUri(null);
+    setPhotoUris([]);
     setResult(null);
+    setDiagnosisSessionId(null);
+    setDiagnosisSessionStatus(null);
     setSelectedFieldIndex(null);
+    setStage("camera");
+  };
+  const retakePhoto = () => {
+    if (diagnosisSessionStatus === "needs_expert_review") {
+      reset();
+      return;
+    }
+    analysisSocketRef.current?.close();
+    analysisSocketRef.current = null;
+    setPhotoUri(null);
+    setPhotoUris([]);
     setStage("camera");
   };
 
   const speakText = useCallback(
     async (text: string, label: string) => {
       if (!text || !userId) return;
+      if (speakingLabel === label && speechSoundRef.current) {
+        const status = await speechSoundRef.current.getStatusAsync();
+        if (status.isLoaded && status.isPlaying) {
+          await speechSoundRef.current.pauseAsync();
+          setSpeechPaused(true);
+        } else if (status.isLoaded) {
+          await speechSoundRef.current.playAsync();
+          setSpeechPaused(false);
+        }
+        return;
+      }
       setSpeakingLabel(label);
+      setSpeechPaused(false);
       try {
         await speechSoundRef.current?.unloadAsync().catch(() => {});
         const response = await axios.post(
@@ -302,7 +453,7 @@ export default function HomeScreen() {
           { uri: audioUrl },
           { shouldPlay: true },
         );
-        speechSoundRef.current = sound;
+        speechSoundRef.current = sound as unknown as SpeechSound;
         sound.setOnPlaybackStatusUpdate(
           (status: { isLoaded: boolean; didJustFinish?: boolean }) => {
             if (status.isLoaded && status.didJustFinish) {
@@ -311,6 +462,7 @@ export default function HomeScreen() {
                 speechSoundRef.current = null;
               }
               setSpeakingLabel(null);
+              setSpeechPaused(false);
             }
           },
         );
@@ -320,9 +472,10 @@ export default function HomeScreen() {
           error?.response?.data?.error ?? "Could not generate spoken guidance.",
         );
         setSpeakingLabel(null);
+        setSpeechPaused(false);
       }
     },
-    [userId],
+    [speakingLabel, userId],
   );
 
   if (!permission?.granted)
@@ -362,13 +515,11 @@ export default function HomeScreen() {
           </View>
           <View style={styles.guide}>
             <View style={styles.guideCorners} />
-            <Text style={styles.guideText}>
-              Fit one affected leaf in the frame
-            </Text>
+            <Text style={styles.guideText}>Fit one crop leaf in the frame</Text>
           </View>
           <View style={styles.captureBar}>
             <Text style={styles.captureHint}>
-              Good light • sharp focus • no shadows
+              Crop leaf only • good light • sharp focus
             </Text>
             <TouchableOpacity style={styles.shutter} onPress={capture}>
               <View style={styles.shutterCore} />
@@ -428,6 +579,7 @@ export default function HomeScreen() {
         onReset={reset}
         onSpeak={speakText}
         speakingLabel={speakingLabel}
+        speechPaused={speechPaused}
       />
     );
 
@@ -441,6 +593,38 @@ export default function HomeScreen() {
           stage, and farm history.
         </Text>
         <Image source={{ uri: photoUri! }} style={styles.preview} />
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.photoStrip}
+        >
+          {photoUris.map((uri, index) => (
+            <TouchableOpacity
+              key={`${uri}-${index}`}
+              onPress={() => setPhotoUri(uri)}
+            >
+              <Image source={{ uri }} style={styles.photoThumbnail} />
+            </TouchableOpacity>
+          ))}
+          <TouchableOpacity style={styles.addPhoto} onPress={addPhoto}>
+            <Ionicons name="add" size={25} color="#1b6b43" />
+            <Text style={styles.addPhotoText}>Add angles</Text>
+          </TouchableOpacity>
+        </ScrollView>
+        <Text style={styles.photoCount}>
+          {photoUris.length} of 2 minimum photos selected
+        </Text>
+        <View style={styles.photoRule}>
+          <Ionicons name="leaf" size={22} color="#1b6b43" />
+          <View style={styles.photoRuleCopy}>
+            <Text style={styles.photoRuleTitle}>Crop leaf photos only</Text>
+            <Text style={styles.photoRuleText}>
+              We check that the image shows a clear crop leaf before starting
+              disease analysis. Photos of animals, sky, tools, or unclear
+              subjects will be asked to retake.
+            </Text>
+          </View>
+        </View>
         <Text style={styles.sectionTitle}>Choose field</Text>
         {fieldsLoading ? (
           <ActivityIndicator color="#1b6b43" />
@@ -490,11 +674,44 @@ export default function HomeScreen() {
         )}
         <TouchableOpacity style={styles.primary} onPress={analyze}>
           <Ionicons name="sparkles" size={18} color="#fff" />
-          <Text style={styles.primaryText}>Get diagnosis</Text>
+          <Text style={styles.primaryText}>Start diagnosis</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={styles.secondary} onPress={reset}>
+        <TouchableOpacity style={styles.secondary} onPress={retakePhoto}>
           <Text style={styles.secondaryText}>Retake photo</Text>
         </TouchableOpacity>
+        {savedDiagnoses.length ? (
+          <View style={styles.savedSection}>
+            <Text style={styles.sectionTitle}>Saved diagnoses</Text>
+            {savedDiagnoses.slice(0, 5).map((saved) => (
+              <View key={saved.id} style={styles.savedCard}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.infoTitle}>
+                    {saved.finalAnalysis?.diagnosis_name ??
+                      saved.finalPrediction?.predicted_class ??
+                      "Diagnosis in progress"}
+                  </Text>
+                  <Text style={styles.infoCopy}>
+                    {saved.selectedCrop || "Crop scan"} · {saved.status}
+                  </Text>
+                  {saved.createdAt ? (
+                    <Text style={styles.referenceMeta}>
+                      {new Date(saved.createdAt).toLocaleDateString()}
+                    </Text>
+                  ) : null}
+                </View>
+                <Ionicons
+                  name={
+                    saved.status === "complete"
+                      ? "checkmark-circle"
+                      : "time-outline"
+                  }
+                  size={22}
+                  color={saved.status === "complete" ? "#1b6b43" : "#9a6b15"}
+                />
+              </View>
+            ))}
+          </View>
+        ) : null}
       </ScrollView>
     </SafeAreaView>
   );
@@ -614,12 +831,14 @@ function ResultFlowScreen({
   onReset,
   onSpeak,
   speakingLabel,
+  speechPaused,
 }: {
   result: ResultPayload | null;
   photoUri: string;
   onReset: () => void;
   onSpeak: (text: string, label: string) => Promise<void>;
   speakingLabel: string | null;
+  speechPaused: boolean;
 }) {
   const ai = result?.ai_analysis ?? null;
   const prediction = result?.prediction;
@@ -711,7 +930,8 @@ function ResultFlowScreen({
               icon="partly-sunny-outline"
               title="Diagnosis + weather"
               onSpeak={() => onSpeak(narration, currentStep.title)}
-              speaking={speakingLabel === currentStep.title}
+              speaking={speakingLabel === currentStep.title && !speechPaused}
+              paused={speakingLabel === currentStep.title && speechPaused}
             />
             <Text style={styles.summary}>
               {ai?.summary ??
@@ -757,7 +977,8 @@ function ResultFlowScreen({
               icon="alert-circle-outline"
               title="Causes + symptoms"
               onSpeak={() => onSpeak(narration, currentStep.title)}
-              speaking={speakingLabel === currentStep.title}
+              speaking={speakingLabel === currentStep.title && !speechPaused}
+              paused={speakingLabel === currentStep.title && speechPaused}
             />
             {ai ? (
               <>
@@ -788,7 +1009,8 @@ function ResultFlowScreen({
               icon="medkit-outline"
               title="Treatment actions"
               onSpeak={() => onSpeak(narration, currentStep.title)}
-              speaking={speakingLabel === currentStep.title}
+              speaking={speakingLabel === currentStep.title && !speechPaused}
+              paused={speakingLabel === currentStep.title && speechPaused}
             />
             {ai ? (
               <>
@@ -833,11 +1055,26 @@ function ResultFlowScreen({
               icon="images-outline"
               title="Reference photos + videos"
               onSpeak={() => onSpeak(narration, currentStep.title)}
-              speaking={speakingLabel === currentStep.title}
+              speaking={speakingLabel === currentStep.title && !speechPaused}
+              paused={speakingLabel === currentStep.title && speechPaused}
             />
             <Text style={styles.infoCopy}>
               Use these visuals to compare the disease pattern with your leaf.
             </Text>
+            {ai?.generated_image?.url ? (
+              <View style={styles.generatedImageCard}>
+                <Text style={styles.sectionSubhead}>
+                  OpenAI symptom explanation
+                </Text>
+                <Image
+                  source={{ uri: ai.generated_image.url }}
+                  style={styles.generatedImage}
+                />
+                <Text style={styles.referenceMeta}>
+                  Educational illustration generated from the confirmed result
+                </Text>
+              </View>
+            ) : null}
             <Text style={styles.sectionSubhead}>Similar reference photos</Text>
             {photos.length ? (
               <ScrollView
@@ -914,7 +1151,8 @@ function ResultFlowScreen({
               icon="location-outline"
               title="Nearby help"
               onSpeak={() => onSpeak(narration, currentStep.title)}
-              speaking={speakingLabel === currentStep.title}
+              speaking={speakingLabel === currentStep.title && !speechPaused}
+              paused={speakingLabel === currentStep.title && speechPaused}
             />
             {nearbyResources.length ? (
               nearbyResources.map((resource, index) => (
@@ -1003,11 +1241,13 @@ function SectionHeading({
   title,
   onSpeak,
   speaking = false,
+  paused = false,
 }: {
   icon: keyof typeof Ionicons.glyphMap;
   title: string;
   onSpeak?: () => void;
   speaking?: boolean;
+  paused?: boolean;
 }) {
   return (
     <View style={styles.sectionHeader}>
@@ -1018,12 +1258,12 @@ function SectionHeading({
       {onSpeak ? (
         <TouchableOpacity style={styles.speakButton} onPress={onSpeak}>
           <Ionicons
-            name={speaking ? "volume-high" : "mic-outline"}
+            name={speaking ? "volume-high" : paused ? "play" : "mic-outline"}
             size={16}
             color="#1b6b43"
           />
           <Text style={styles.speakButtonText}>
-            {speaking ? "Speaking" : "Speak"}
+            {speaking ? "Pause" : paused ? "Resume" : "Speak"}
           </Text>
         </TouchableOpacity>
       ) : null}
@@ -1129,6 +1369,54 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   preview: { width: "100%", height: 210, borderRadius: 20, marginVertical: 22 },
+  photoRule: {
+    backgroundColor: "#e9f7ec",
+    borderRadius: 16,
+    padding: 14,
+    marginTop: -8,
+    marginBottom: 20,
+    borderWidth: 1,
+    borderColor: "#cce8d2",
+    flexDirection: "row",
+    gap: 11,
+  },
+  photoRuleCopy: { flex: 1 },
+  photoRuleTitle: { fontSize: 14, fontWeight: "900", color: "#153d28" },
+  photoRuleText: {
+    fontSize: 13,
+    lineHeight: 19,
+    color: "#487154",
+    marginTop: 3,
+  },
+  photoStrip: { gap: 10, paddingVertical: 10 },
+  photoThumbnail: {
+    width: 72,
+    height: 58,
+    borderRadius: 10,
+    backgroundColor: "#e3ebe4",
+  },
+  addPhoto: {
+    width: 92,
+    height: 58,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#b9d8c0",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  addPhotoText: { fontSize: 11, fontWeight: "800", color: "#1b6b43" },
+  photoCount: { fontSize: 12, color: "#6f8275", marginBottom: 12 },
+  savedSection: { marginTop: 24, gap: 10 },
+  savedCard: {
+    backgroundColor: "#f5faf5",
+    borderRadius: 14,
+    padding: 13,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    borderWidth: 1,
+    borderColor: "#dcebdd",
+  },
   sectionTitle: { fontSize: 18, fontWeight: "900", color: "#153d28" },
   sectionSubhead: {
     fontSize: 15,
@@ -1369,6 +1657,18 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     gap: 10,
     marginVertical: 18,
+  },
+  generatedImageCard: {
+    backgroundColor: "#f5faf5",
+    borderRadius: 16,
+    padding: 12,
+    marginTop: 8,
+  },
+  generatedImage: {
+    width: "100%",
+    aspectRatio: 1,
+    borderRadius: 12,
+    backgroundColor: "#e3ebe4",
   },
   horizontalRow: { gap: 12 },
   mediaCard: { width: 150 },

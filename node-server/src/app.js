@@ -13,6 +13,16 @@ import weatherRouter from "./routers/weatherRouter.js";
 import { authMiddleware } from "./middleware/authMiddleware.js";
 import { uploadSingle } from "./middleware/uploadMiddleware.js";
 import { createDiagnosis } from "./services/diagnosisAgent.js";
+import { generateDiagnosisImage } from "./services/diagnosisImageService.js";
+import { validatePlantLeafImage } from "./services/plantImageValidationService.js";
+import {
+  getDiagnosisSession,
+  listDiagnosisSessions,
+  getOrCreateDiagnosisSession,
+  recordEvidencePhoto,
+  recordConfirmedDiagnosis,
+  recordRejectedAttempt,
+} from "./services/diagnosisSessionService.js";
 import { FieldProfileModel } from "./models/fieldProfileModel.js";
 import { findNearbyCropResources } from "./services/nearbyResourcesService.js";
 import { emitAnalysisEvent } from "./realtime.js";
@@ -24,6 +34,15 @@ const projectRoot = path.resolve(__dirname, "../..");
 const openai = process.env.OPENAI_API_KEY
   ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
   : null;
+
+function numericSetting(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value >= 0 && value <= 1 ? value : fallback;
+}
+
+const MIN_DISEASE_CONFIDENCE = numericSetting("DISEASE_MIN_CONFIDENCE", 0.65);
+const MIN_DISEASE_MARGIN = numericSetting("DISEASE_MIN_MARGIN", 0.15);
+const REQUIRED_EVIDENCE_PHOTOS = 2;
 
 function emitProgress(requestId, type, label, detail, progress) {
   emitAnalysisEvent(requestId, {
@@ -62,6 +81,88 @@ async function resolveYouTubeVideoMeta(searchQuery) {
       thumbnail_url: null,
     };
   }
+}
+
+async function loadSelectedFieldContext({
+  userId,
+  selectedFieldIndex,
+  selectedFieldId,
+}) {
+  let fieldProfile = null;
+  if (userId) {
+    try {
+      fieldProfile = await FieldProfileModel.findOne({ userId }).lean();
+    } catch (error) {
+      console.error(
+        "Could not read field profile for diagnosis:",
+        error.message,
+      );
+    }
+  }
+
+  let selectedField = null;
+  if (fieldProfile && Array.isArray(fieldProfile.fields)) {
+    if (
+      selectedFieldIndex !== undefined &&
+      fieldProfile.fields[selectedFieldIndex]
+    ) {
+      selectedField = fieldProfile.fields[selectedFieldIndex];
+    } else if (selectedFieldId) {
+      selectedField = fieldProfile.fields.find(
+        (field) =>
+          String(field._id) === String(selectedFieldId) ||
+          String(field.id) === String(selectedFieldId),
+      );
+    }
+  }
+
+  return { fieldProfile, selectedField };
+}
+
+export function validateDiseasePrediction(prediction) {
+  const confidence = Number(prediction?.confidence);
+  const topPredictions = Array.isArray(prediction?.top_predictions)
+    ? prediction.top_predictions
+    : [];
+  const secondScore = Number(topPredictions[1]?.score);
+  const margin =
+    Number.isFinite(confidence) && Number.isFinite(secondScore)
+      ? confidence - secondScore
+      : null;
+
+  if (!Number.isFinite(confidence)) {
+    return {
+      accepted: false,
+      status: "needs_another_leaf_photo",
+      message:
+        "We could not get a reliable result from this leaf photo. Please take another close photo of one affected leaf.",
+    };
+  }
+  if (confidence < MIN_DISEASE_CONFIDENCE) {
+    return {
+      accepted: false,
+      status: "needs_another_leaf_photo",
+      confidence,
+      margin,
+      message:
+        "The disease result is not certain enough. Please take a closer photo of one affected leaf in good light.",
+    };
+  }
+  if (margin !== null && margin < MIN_DISEASE_MARGIN) {
+    return {
+      accepted: false,
+      status: "needs_another_leaf_photo",
+      confidence,
+      margin,
+      message:
+        "Two possible leaf conditions look too similar. Please photograph a different affected leaf, including both healthy and damaged areas.",
+    };
+  }
+  return {
+    accepted: true,
+    confidence,
+    margin,
+  };
 }
 
 app.use(cors());
@@ -117,6 +218,29 @@ app.get("/db-status", async (req, res) => {
 app.use("/api/auth", authRouter);
 app.use("/api/field-profile", fieldProfileRouter);
 app.use("/api/weather", weatherRouter);
+
+app.get("/api/diagnosis-sessions/:sessionId", async (req, res) => {
+  try {
+    const session = await getDiagnosisSession({
+      sessionId: req.params.sessionId,
+      userId: req.body.userId,
+    });
+    if (!session)
+      return res.status(404).json({ error: "Diagnosis session not found." });
+    return res.json({ session });
+  } catch (error) {
+    return res.status(400).json({ error: "Could not load diagnosis session." });
+  }
+});
+
+app.get("/api/diagnosis-sessions", async (req, res) => {
+  try {
+    const sessions = await listDiagnosisSessions({ userId: req.body.userId });
+    return res.json({ sessions });
+  } catch (error) {
+    return res.status(400).json({ error: "Could not load saved diagnoses." });
+  }
+});
 
 app.post("/api/tts", async (req, res) => {
   if (!openai) {
@@ -188,6 +312,30 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
   const topK = Number(req.body.top_k || 5);
   const userId = req.body.userId;
   const requestId = req.body.requestId || req.query.requestId || null;
+  let fieldProfile = null;
+  let selectedField = null;
+  let diagnosisSession = null;
+
+  try {
+    ({ fieldProfile, selectedField } = await loadSelectedFieldContext({
+      userId,
+      selectedFieldIndex: req.body.selectedFieldIndex,
+      selectedFieldId: req.body.selectedFieldId,
+    }));
+    diagnosisSession = await getOrCreateDiagnosisSession({
+      sessionId: req.body.diagnosisSessionId,
+      userId,
+      selectedFieldId: selectedField?._id,
+      selectedCrop: selectedField?.crop || "",
+    });
+  } catch (error) {
+    console.error("Could not start diagnosis session:", error.message);
+    await fs.promises.unlink(uploadPath).catch(() => {});
+    return res.status(503).json({
+      error:
+        "We could not start the diagnosis session. Please try again shortly.",
+    });
+  }
 
   emitProgress(
     requestId,
@@ -198,7 +346,138 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
   );
 
   try {
-    // 1) call python predict
+    // 1) Check whether the photo is usable before asking the disease model to
+    // classify it. The disease classifier is closed-set, so it cannot safely
+    // decide that a dark, blurred, or unrelated image is "none of the above".
+    let validationResponse;
+    try {
+      emitProgress(
+        requestId,
+        "photo_validation",
+        "Checking photo quality",
+        "Making sure the leaf details are visible before analysis.",
+        10,
+      );
+      validationResponse = await fetch(
+        `${pythonBaseUrl}/validate-image?image_path=${encodeURIComponent(uploadPath)}`,
+      );
+    } catch (error) {
+      return res.status(503).json({
+        error: "Photo validation service is offline.",
+        detail: `Could not reach Python server at ${pythonBaseUrl}. Start python-server/run_server.sh and try again.`,
+      });
+    }
+
+    const validation = await validationResponse.json().catch(() => ({}));
+    if (!validationResponse.ok) {
+      return res.status(502).json({
+        error: "Photo validation server error",
+        detail: validation,
+      });
+    }
+    if (!validation.accepted) {
+      // The image was only stored temporarily by Multer. Do not retain a photo
+      // that cannot enter the diagnostic workflow.
+      await fs.promises.unlink(uploadPath).catch(() => {});
+      emitProgress(
+        requestId,
+        "photo_retake_needed",
+        "Please retake the photo",
+        validation.message || "The photo needs to be retaken before analysis.",
+        10,
+      );
+      const session = await recordRejectedAttempt({
+        session: diagnosisSession,
+        status: validation.status || "retake_photo",
+        guidance:
+          validation.message || "Please retake the photo before analysis.",
+        qualityValidation: validation,
+      });
+      const needsExpertReview = session.status === "needs_expert_review";
+      return res.status(422).json({
+        error: needsExpertReview
+          ? "We could not get a reliable leaf photo after three attempts. This scan is ready for expert review."
+          : validation.message || "Please retake the photo before analysis.",
+        status: needsExpertReview
+          ? "needs_expert_review"
+          : validation.status || "retake_photo",
+        validation,
+        session,
+      });
+    }
+    emitProgress(
+      requestId,
+      "photo_validated",
+      "Photo quality confirmed",
+      "Leaf details are clear enough for disease analysis.",
+      15,
+    );
+
+    // 2) Confirm this is an inspectable crop leaf. Quality checks alone cannot
+    // distinguish a clear photo of a mouse, sky, or tool from a leaf photo.
+    let plant_validation;
+    try {
+      emitProgress(
+        requestId,
+        "plant_validation",
+        "Checking for a crop leaf",
+        "Confirming that this photo contains an inspectable crop leaf.",
+        18,
+      );
+      plant_validation = await validatePlantLeafImage({
+        openai,
+        imagePath: uploadPath,
+        expectedCrop: selectedField?.crop || "",
+      });
+    } catch (error) {
+      console.error("Plant image validation failed:", error.message);
+      await fs.promises.unlink(uploadPath).catch(() => {});
+      return res.status(503).json({
+        error:
+          "We could not verify that this is a crop leaf. Please try again shortly.",
+        status: "plant_validation_unavailable",
+      });
+    }
+    if (!plant_validation.accepted) {
+      await fs.promises.unlink(uploadPath).catch(() => {});
+      emitProgress(
+        requestId,
+        "leaf_retake_needed",
+        plant_validation.status === "confirm_field_crop"
+          ? "Check the selected field"
+          : "Please take a crop leaf photo",
+        plant_validation.message,
+        18,
+      );
+      const session = await recordRejectedAttempt({
+        session: diagnosisSession,
+        status: plant_validation.status,
+        guidance: plant_validation.message,
+        qualityValidation: validation,
+        plantValidation: plant_validation,
+      });
+      const needsExpertReview = session.status === "needs_expert_review";
+      return res.status(422).json({
+        error: needsExpertReview
+          ? "We could not verify a suitable crop leaf after three attempts. This scan is ready for expert review."
+          : plant_validation.message,
+        status: needsExpertReview
+          ? "needs_expert_review"
+          : plant_validation.status,
+        validation,
+        plant_validation,
+        session,
+      });
+    }
+    emitProgress(
+      requestId,
+      "crop_leaf_confirmed",
+      "Crop leaf confirmed",
+      "The photo is ready for disease classification.",
+      20,
+    );
+
+    // 3) Call the disease classifier only after photo and crop-leaf validation.
     let response;
     try {
       emitProgress(
@@ -236,38 +515,100 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       25,
     );
 
-    // 2) Read the farmer profile directly. POST /api/field-profile saves data,
-    // so it must never be used for a lookup during a photo scan.
-    let fieldProfile = null;
-    if (userId) {
-      try {
-        fieldProfile = await FieldProfileModel.findOne({ userId }).lean();
-      } catch (err) {
-        console.error(
-          "Could not read field profile for diagnosis:",
-          err.message,
-        );
-        fieldProfile = null;
+    // 4) A leaf photo can be valid while its disease classification is still
+    // uncertain. Do not turn a weak model guess into treatment guidance.
+    const predictionValidation = validateDiseasePrediction(prediction);
+    if (!predictionValidation.accepted) {
+      if (req.body.collectingBatch === "true") {
+        const evidenceSession = await recordEvidencePhoto({
+          session: diagnosisSession,
+          photo: { path: uploadPath },
+          prediction,
+          qualityValidation: validation,
+          plantValidation: plant_validation,
+          predictionValidation,
+        });
+        await fs.promises.unlink(uploadPath).catch(() => {});
+        return res.status(202).json({
+          status: "more_photos_needed",
+          message:
+            "This angle was saved as supporting evidence. Continue with another clear angle so we can confirm the diagnosis.",
+          session: evidenceSession,
+          prediction,
+          validation,
+          plant_validation,
+          prediction_validation: predictionValidation,
+        });
       }
+      await fs.promises.unlink(uploadPath).catch(() => {});
+      emitProgress(
+        requestId,
+        "another_leaf_photo_needed",
+        "Please take another leaf photo",
+        predictionValidation.message,
+        28,
+      );
+      const session = await recordRejectedAttempt({
+        session: diagnosisSession,
+        status: predictionValidation.status,
+        guidance: predictionValidation.message,
+        qualityValidation: validation,
+        plantValidation: plant_validation,
+        predictionValidation,
+      });
+      const needsExpertReview = session.status === "needs_expert_review";
+      return res.status(422).json({
+        error: needsExpertReview
+          ? "We could not get a confident disease result after three leaf photos. This scan is ready for expert review."
+          : predictionValidation.message,
+        status: needsExpertReview
+          ? "needs_expert_review"
+          : predictionValidation.status,
+        validation,
+        plant_validation,
+        prediction_validation: predictionValidation,
+        session,
+      });
     }
-    // If frontend provided a selected field (index or id), extract that for AI context
-    let selectedField = null;
-    try {
-      const selectedIndex = req.body.selectedFieldIndex;
-      const selectedId = req.body.selectedFieldId;
-      if (fieldProfile && Array.isArray(fieldProfile.fields)) {
-        if (selectedIndex !== undefined && fieldProfile.fields[selectedIndex]) {
-          selectedField = fieldProfile.fields[selectedIndex];
-        } else if (selectedId) {
-          selectedField = fieldProfile.fields.find(
-            (f) =>
-              String(f._id) === String(selectedId) ||
-              String(f.id) === String(selectedId),
-          );
-        }
-      }
-    } catch (e) {
-      selectedField = null;
+    emitProgress(
+      requestId,
+      "prediction_confirmed",
+      "Disease result confirmed",
+      "The result is clear enough to prepare guidance.",
+      30,
+    );
+
+    const evidenceSession = await recordEvidencePhoto({
+      session: diagnosisSession,
+      photo: {
+        path: uploadPath,
+        url: `${req.protocol}://${req.get("host")}${fileUrl}`,
+      },
+      prediction,
+      qualityValidation: validation,
+      plantValidation: plant_validation,
+      predictionValidation,
+    });
+    if (evidenceSession.evidencePhotos < REQUIRED_EVIDENCE_PHOTOS) {
+      await fs.promises.unlink(uploadPath).catch(() => {});
+      const remaining =
+        REQUIRED_EVIDENCE_PHOTOS - evidenceSession.evidencePhotos;
+      emitProgress(
+        requestId,
+        "more_photos_needed",
+        "Upload another leaf photo",
+        `Please add ${remaining} more angle${remaining === 1 ? "" : "s"} so the diagnosis is more precise.`,
+        35,
+      );
+      return res.status(202).json({
+        status: "more_photos_needed",
+        message: `This photo is usable. Please upload ${remaining} more leaf photo${remaining === 1 ? "" : "s"} from a different angle or distance.`,
+        session: evidenceSession,
+        prediction,
+        validation,
+        plant_validation,
+        prediction_validation: predictionValidation,
+      });
     }
 
     emitProgress(
@@ -280,7 +621,7 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       35,
     );
 
-    // 3) obtain weather: prefer client-supplied, otherwise call our weather route if lat/lon supplied
+    // 5) Obtain weather: prefer client-supplied, otherwise call our weather route if lat/lon supplied.
     let weather = req.body.weather || null;
     let weather_error = null;
     const lat = req.body.lat || req.query.lat;
@@ -317,7 +658,7 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       50,
     );
 
-    // 4) Fetch nearby real-world crop-care resources from Google Places.
+    // 6) Fetch nearby real-world crop-care resources from Google Places.
     const nearby_resources = await findNearbyCropResources({
       lat,
       lon,
@@ -335,7 +676,7 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       60,
     );
 
-    // 5) Serve matching examples from the local PlantDoc reference collection.
+    // 7) Serve matching examples from the local PlantDoc reference collection.
     const samplesDir = path.join(
       projectRoot,
       "python-server",
@@ -370,7 +711,7 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       70,
     );
 
-    // 6) The Agents SDK validates its structured response with the Zod schema.
+    // 8) The Agents SDK validates its structured response with the Zod schema.
     let ai_analysis = null;
     try {
       emitProgress(
@@ -382,6 +723,7 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       );
       ai_analysis = await createDiagnosis({
         prediction,
+        evidence_photos: diagnosisSession.evidencePhotos,
         selected_field: selectedField,
         field_profile: fieldProfile,
         weather,
@@ -390,6 +732,24 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       });
     } catch (err) {
       console.error("OpenAI diagnosis agent failed:", err.message);
+    }
+
+    if (!ai_analysis) {
+      await fs.promises.unlink(uploadPath).catch(() => {});
+      return res.status(502).json({
+        error:
+          "The confirmed scan could not receive a structured OpenAI explanation. Please try again.",
+        status: "explanation_unavailable",
+        session: await recordRejectedAttempt({
+          session: diagnosisSession,
+          status: "explanation_unavailable",
+          guidance:
+            "The scan was classified, but the final explanation was unavailable. Please try again.",
+          qualityValidation: validation,
+          plantValidation: plant_validation,
+          predictionValidation,
+        }),
+      });
     }
 
     if (ai_analysis?.video_references?.length) {
@@ -410,6 +770,41 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       };
     }
 
+    let generated_image;
+    try {
+      emitProgress(
+        requestId,
+        "image_generation",
+        "Creating the visual explanation",
+        "Generating a labeled symptom illustration from the confirmed result.",
+        92,
+      );
+      generated_image = await generateDiagnosisImage({
+        openai,
+        imagePath: uploadPath,
+        diagnosis: ai_analysis,
+        prediction,
+        selectedField,
+        outputDirectory: path.join(
+          projectRoot,
+          "public",
+          "generated-diagnosis",
+        ),
+        publicBaseUrl: `${req.protocol}://${req.get("host")}`,
+      });
+      ai_analysis = { ...ai_analysis, generated_image };
+      await fs.promises.unlink(uploadPath).catch(() => {});
+    } catch (err) {
+      console.error("OpenAI diagnosis image generation failed:", err.message);
+      await fs.promises.unlink(uploadPath).catch(() => {});
+      return res.status(502).json({
+        error:
+          "The confirmed scan could not receive its final generated image. Please try again.",
+        status: "image_generation_unavailable",
+        detail: err.message,
+      });
+    }
+
     emitProgress(
       requestId,
       "analysis_ready",
@@ -418,12 +813,25 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       100,
     );
 
-    // 7) return aggregated response
+    const session = await recordConfirmedDiagnosis({
+      session: diagnosisSession,
+      prediction,
+      qualityValidation: validation,
+      plantValidation: plant_validation,
+      predictionValidation,
+      analysis: ai_analysis,
+    });
+
+    // 9) Return the aggregated response.
     return res.status(200).json({
       message: "File uploaded, predicted and analyzed successfully",
       fileUrl,
       userId,
       requestId,
+      session,
+      validation,
+      plant_validation,
+      prediction_validation: predictionValidation,
       prediction,
       field_profile: fieldProfile,
       weather,
@@ -431,6 +839,7 @@ app.post("/api/upload/predict", uploadSingle, async (req, res) => {
       nearby_resources,
       selected_field: selectedField,
       similar_photos,
+      generated_image,
       ai_analysis,
       ai_available: Boolean(ai_analysis),
     });
